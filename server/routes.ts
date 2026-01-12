@@ -74,20 +74,54 @@ export async function registerRoutes(
     return allowedRoles.includes(userRole);
   };
 
+  // SECURITY: Strip forbidden fields from mutation payloads to prevent injection attacks
+  // This prevents clients from overwriting id, organizationId, or other protected fields
+  const stripForbiddenFields = <T extends Record<string, any>>(
+    data: T, 
+    forbiddenFields: string[] = ["id", "organizationId", "siteId", "createdAt", "updatedAt"]
+  ): Partial<T> => {
+    const sanitized = { ...data };
+    for (const field of forbiddenFields) {
+      delete sanitized[field];
+    }
+    return sanitized;
+  };
+
+  // SECURITY: Assert that a resource belongs to the user's organization
+  // Returns 404 (not 403) to prevent ID enumeration attacks
+  const assertTenantAccess = (
+    resource: { organizationId?: string } | null | undefined,
+    userOrgId: string | undefined,
+    res: Response
+  ): boolean => {
+    if (!resource) {
+      res.status(404).json({ message: "Not found" });
+      return false;
+    }
+    if (resource.organizationId !== userOrgId) {
+      // SECURITY: Return 404 instead of 403 to prevent ID enumeration
+      res.status(404).json({ message: "Not found" });
+      return false;
+    }
+    return true;
+  };
+
   // Middleware to check corporate-level access
+  // NOTE: Returns 404 to prevent info leakage about user roles
   const requireCorporateAccess = async (req: Request, res: Response, next: NextFunction) => {
     const ctx = await getUserContext(req);
     if (!hasRole(ctx.role, ["corporate_admin", "corporate_viewer"])) {
-      return res.status(403).json({ message: "Forbidden: Corporate access required" });
+      return res.status(404).json({ message: "Not found" });
     }
     next();
   };
 
   // Middleware to check admin access
+  // NOTE: Returns 404 to prevent info leakage about user roles
   const requireAdminAccess = async (req: Request, res: Response, next: NextFunction) => {
     const ctx = await getUserContext(req);
     if (!hasRole(ctx.role, ["corporate_admin", "site_owner"])) {
-      return res.status(403).json({ message: "Forbidden: Admin access required" });
+      return res.status(404).json({ message: "Not found" });
     }
     next();
   };
@@ -118,13 +152,18 @@ export async function registerRoutes(
 
       const passwordHash = await bcrypt.hash(password, 10);
 
+      // Generate a unique userId for JWT-based users
+      const userId = crypto.randomUUID();
+
       const user = await storage.createSiteUser({
+        userId,
         organizationId: orgId,
         email: email.toLowerCase(),
         passwordHash,
         firstName,
         lastName,
         status: "active",
+        role: "staff", // Default role for new signups
       });
 
       await storage.createEventLog({
@@ -244,7 +283,7 @@ export async function registerRoutes(
   });
 
   // Dashboard (scoped by user's organization/site)
-  app.get("/api/dashboard/stats", isAuthenticated, async (req, res) => {
+  app.get("/api/dashboard/stats", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Site users see their site stats, corporate users see org-wide stats
@@ -259,7 +298,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/dashboard/activity", isAuthenticated, async (req, res) => {
+  app.get("/api/dashboard/activity", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Site users see their site activity, corporate users see org-wide activity
@@ -284,7 +323,7 @@ export async function registerRoutes(
   });
 
   // Organizations (all users can only see their own organization)
-  app.get("/api/organizations", isAuthenticated, async (req, res) => {
+  app.get("/api/organizations", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // All users only see their own organization - no cross-tenant access
@@ -300,7 +339,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/organizations/:id", isAuthenticated, async (req, res) => {
+  app.get("/api/organizations/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const org = await storage.getOrganization(req.params.id);
@@ -315,7 +354,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/organizations", isAuthenticated, async (req, res) => {
+  app.post("/api/organizations", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Organization creation is typically a system/superadmin function
@@ -327,7 +366,7 @@ export async function registerRoutes(
       // Disabled for security - uncomment if needed with proper system admin role
       /*
       if (!hasRole(ctx.role, ["corporate_admin"])) {
-        return res.status(403).json({ message: "Forbidden: Corporate admin access required" });
+        return res.status(404).json({ message: "Not found" });
       }
       const org = await storage.createOrganization(req.body);
       await storage.createEventLog({
@@ -346,12 +385,12 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/organizations/:id", isAuthenticated, async (req, res) => {
+  app.patch("/api/organizations/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Only corporate admins can update organizations, and only their own
       if (!hasRole(ctx.role, ["corporate_admin"])) {
-        return res.status(403).json({ message: "Forbidden: Corporate admin access required" });
+        return res.status(404).json({ message: "Not found" });
       }
       // Return 404 for cross-org access (prevents ID enumeration)
       if (ctx.organizationId !== req.params.id) {
@@ -370,7 +409,7 @@ export async function registerRoutes(
   });
 
   // Sites (strictly scoped to user's organization)
-  app.get("/api/sites", isAuthenticated, async (req, res) => {
+  app.get("/api/sites", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
@@ -380,7 +419,7 @@ export async function registerRoutes(
       // Validate organizationId query param matches user's org (reject cross-org queries)
       const queryOrgId = req.query.organizationId as string | undefined;
       if (queryOrgId && queryOrgId !== ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden: Cannot access another organization's sites" });
+        return res.status(404).json({ message: "Not found's sites" });
       }
       
       // Corporate users can see all sites in their org, site users see their site only
@@ -399,7 +438,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/sites/:id", isAuthenticated, async (req, res) => {
+  app.get("/api/sites/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const site = await storage.getSite(req.params.id);
@@ -421,15 +460,16 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/sites", isAuthenticated, async (req, res) => {
+  app.post("/api/sites", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Only corporate admins can create sites
+      // SECURITY: Return 404 instead of 403 to prevent role enumeration
       if (!hasRole(ctx.role, ["corporate_admin"])) {
-        return res.status(403).json({ message: "Forbidden: Corporate admin access required" });
+        return res.status(404).json({ message: "Not found" });
       }
       if (!ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden: No organization context" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       // Force organizationId to user's org to prevent cross-org site creation
@@ -452,12 +492,13 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/sites/:id", isAuthenticated, async (req, res) => {
+  app.patch("/api/sites/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Only corporate admins can update sites
+      // SECURITY: Return 404 instead of 403 to prevent role enumeration
       if (!hasRole(ctx.role, ["corporate_admin"])) {
-        return res.status(403).json({ message: "Forbidden: Corporate admin access required" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       // Verify site belongs to user's organization
@@ -485,7 +526,7 @@ export async function registerRoutes(
   });
 
   // Users (Site Users) - scoped by organization/site
-  app.get("/api/users", isAuthenticated, async (req, res) => {
+  app.get("/api/users", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Corporate users see org users, site users see their site users
@@ -504,15 +545,16 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/users", isAuthenticated, async (req, res) => {
+  app.post("/api/users", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Only admins can create users
+      // SECURITY: Return 404 instead of 403 to prevent role enumeration
       if (!hasRole(ctx.role, ["corporate_admin", "site_owner"])) {
-        return res.status(403).json({ message: "Forbidden: Admin access required" });
+        return res.status(404).json({ message: "Not found" });
       }
       if (!ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden: No organization context" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       // Force organizationId to user's org to prevent cross-org user creation
@@ -523,7 +565,7 @@ export async function registerRoutes(
       if (siteId) {
         const site = await storage.getSite(siteId);
         if (!site || site.organizationId !== ctx.organizationId) {
-          return res.status(403).json({ message: "Forbidden: Cannot assign user to site outside your organization" });
+          return res.status(404).json({ message: "Not found" });
         }
       }
       
@@ -554,7 +596,7 @@ export async function registerRoutes(
   });
 
   // Children (scoped by user's organization/site)
-  app.get("/api/children", isAuthenticated, async (req, res) => {
+  app.get("/api/children", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
@@ -573,7 +615,7 @@ export async function registerRoutes(
       // Optional siteId filter from query - must be validated
       const querySiteId = req.query.siteId as string | undefined;
       if (querySiteId && !allowedSiteIds.has(querySiteId)) {
-        return res.status(403).json({ message: "Forbidden: Cannot access that site" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const siteId = querySiteId || (hasRole(ctx.role, ["corporate_admin", "corporate_viewer"]) ? undefined : ctx.siteId);
@@ -591,7 +633,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/children/:id", isAuthenticated, async (req, res) => {
+  app.get("/api/children/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const child = await storage.getChild(req.params.id);
@@ -606,11 +648,11 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/children", isAuthenticated, async (req, res) => {
+  app.post("/api/children", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden: No organization context" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       // Derive siteId from user context if not corporate level
@@ -624,7 +666,7 @@ export async function registerRoutes(
       
       // Validate site belongs to user's organization
       if (!await verifySiteAccess(siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden: Cannot create child at that site" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const child = await storage.createChild({ ...req.body, siteId });
@@ -645,7 +687,7 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/children/:id", isAuthenticated, async (req, res) => {
+  app.patch("/api/children/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const existingChild = await storage.getChild(req.params.id);
@@ -731,15 +773,6 @@ export async function registerRoutes(
     return false;
   };
 
-  // Security helper: Strip forbidden fields from mutation payloads to prevent escalation
-  const stripForbiddenFields = (payload: Record<string, any>, forbiddenFields: string[]): Record<string, any> => {
-    const sanitized = { ...payload };
-    for (const field of forbiddenFields) {
-      delete sanitized[field];
-    }
-    return sanitized;
-  };
-
   // Get allowed site IDs for the current user context
   const getAllowedSiteIds = async (ctx: UserContext): Promise<Set<string>> => {
     if (!ctx.organizationId) return new Set();
@@ -754,7 +787,7 @@ export async function registerRoutes(
   };
 
   // Guardians (with child relationships, scoped by organization/site)
-  app.get("/api/guardians", isAuthenticated, async (req, res) => {
+  app.get("/api/guardians", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
@@ -798,7 +831,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/guardians/:id", isAuthenticated, async (req, res) => {
+  app.get("/api/guardians/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const guardian = await storage.getGuardian(req.params.id);
@@ -809,7 +842,7 @@ export async function registerRoutes(
       // Verify user has access to this guardian
       const hasAccess = await verifyGuardianAccess(guardian.id, ctx);
       if (!hasAccess) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const linkedChildren = await storage.getChildrenByGuardian(guardian.id);
@@ -823,11 +856,11 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/guardians", isAuthenticated, async (req, res) => {
+  app.post("/api/guardians", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden: No organization context" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       // If childId is provided, verify user has access to that child (includes org check)
@@ -838,7 +871,7 @@ export async function registerRoutes(
         }
         // Use verifySiteAccess which includes org validation
         if (!await verifySiteAccess(child.siteId, ctx)) {
-          return res.status(403).json({ message: "Cannot create guardian for child at different site/organization" });
+          return res.status(404).json({ message: "Not found" });
         }
       }
       
@@ -877,11 +910,11 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/guardians/:id", isAuthenticated, async (req, res) => {
+  app.patch("/api/guardians/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden: No organization context" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const existingGuardian = await storage.getGuardian(req.params.id);
@@ -910,7 +943,7 @@ export async function registerRoutes(
   });
 
   // Incidents (scoped by user's organization/site)
-  app.get("/api/incidents", isAuthenticated, async (req, res) => {
+  app.get("/api/incidents", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
@@ -929,7 +962,7 @@ export async function registerRoutes(
       // Optional siteId filter from query - must be validated
       const querySiteId = req.query.siteId as string | undefined;
       if (querySiteId && !allowedSiteIds.has(querySiteId)) {
-        return res.status(403).json({ message: "Forbidden: Cannot access that site" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const siteId = querySiteId || (hasRole(ctx.role, ["corporate_admin", "corporate_viewer"]) ? undefined : ctx.siteId);
@@ -960,7 +993,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/incidents/:id", isAuthenticated, async (req, res) => {
+  app.get("/api/incidents/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const incident = await storage.getIncident(req.params.id);
@@ -983,11 +1016,11 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/incidents", isAuthenticated, async (req, res) => {
+  app.post("/api/incidents", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden: No organization context" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       // Derive siteId from user context if not corporate level
@@ -1001,7 +1034,7 @@ export async function registerRoutes(
       
       // Validate site belongs to user's organization
       if (!await verifySiteAccess(siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden: Cannot create incident at that site" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       // Verify the child belongs to the site and user has access
@@ -1038,7 +1071,7 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/incidents/:id", isAuthenticated, async (req, res) => {
+  app.patch("/api/incidents/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const existingIncident = await storage.getIncident(req.params.id);
@@ -1054,7 +1087,7 @@ export async function registerRoutes(
       const updateData = stripForbiddenFields(req.body, ["id", "organizationId"]);
       if (updateData.siteId && updateData.siteId !== existingIncident.siteId) {
         if (!await verifySiteAccess(updateData.siteId, ctx)) {
-          return res.status(403).json({ message: "Cannot move incident to different site/organization" });
+          return res.status(404).json({ message: "Not found" });
         }
       }
       if (updateData.childId && updateData.childId !== existingIncident.childId) {
@@ -1063,7 +1096,7 @@ export async function registerRoutes(
           return res.status(404).json({ message: "Child not found" });
         }
         if (!await verifySiteAccess(child.siteId, ctx)) {
-          return res.status(403).json({ message: "Cannot link incident to child outside your organization" });
+          return res.status(404).json({ message: "Not found" });
         }
       }
       
@@ -1088,7 +1121,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/incidents/:id/close", isAuthenticated, async (req, res) => {
+  app.post("/api/incidents/:id/close", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const existingIncident = await storage.getIncident(req.params.id);
@@ -1122,7 +1155,7 @@ export async function registerRoutes(
   });
 
   // Parent Notifications - Immutable workflow (scoped by incident access)
-  app.get("/api/incidents/:incidentId/notifications", isAuthenticated, async (req, res) => {
+  app.get("/api/incidents/:incidentId/notifications", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const incident = await storage.getIncident(req.params.incidentId);
@@ -1131,7 +1164,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this incident's site (includes org check)
       if (!await verifySiteAccess(incident.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const notifications = await storage.getParentNotifications(req.params.incidentId);
@@ -1142,7 +1175,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/incidents/:incidentId/notifications", isAuthenticated, async (req, res) => {
+  app.post("/api/incidents/:incidentId/notifications", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const incident = await storage.getIncident(req.params.incidentId);
@@ -1151,7 +1184,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this incident's site (includes org check)
       if (!await verifySiteAccess(incident.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
 
       // Create immutable snapshot of the message
@@ -1195,7 +1228,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/notifications/:id/acknowledge", isAuthenticated, async (req, res) => {
+  app.post("/api/notifications/:id/acknowledge", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       
@@ -1212,7 +1245,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this incident's site (includes org check)
       if (!await verifySiteAccess(incident.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const { signature, notes } = req.body;
@@ -1244,7 +1277,7 @@ export async function registerRoutes(
   });
 
   // Export parent acknowledgments for an incident (compliance export)
-  app.get("/api/incidents/:incidentId/notifications/export", isAuthenticated, async (req, res) => {
+  app.get("/api/incidents/:incidentId/notifications/export", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const incident = await storage.getIncident(req.params.incidentId);
@@ -1253,7 +1286,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this incident's site (includes org check)
       if (!await verifySiteAccess(incident.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const notifications = await storage.getParentNotifications(req.params.incidentId);
@@ -1288,7 +1321,7 @@ export async function registerRoutes(
   });
 
   // Medications (scoped by user's organization/site)
-  app.get("/api/medications", isAuthenticated, async (req, res) => {
+  app.get("/api/medications", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       if (!ctx.organizationId) {
@@ -1318,7 +1351,7 @@ export async function registerRoutes(
       // Validate childId filter if provided
       const childId = req.query.childId as string | undefined;
       if (childId && !accessibleChildIds.has(childId)) {
-        return res.status(403).json({ message: "Forbidden: Cannot access that child's medications" });
+        return res.status(404).json({ message: "Not found's medications" });
       }
       
       let medicationList = await storage.getMedications(childId);
@@ -1343,7 +1376,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/medications/:id", isAuthenticated, async (req, res) => {
+  app.get("/api/medications/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const medication = await storage.getMedication(req.params.id);
@@ -1357,7 +1390,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this child's site (includes org check)
       if (!await verifySiteAccess(child.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       const logs = await storage.getMedicationLogs(medication.id);
       res.json({ 
@@ -1371,7 +1404,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/medications/:id/logs", isAuthenticated, async (req, res) => {
+  app.get("/api/medications/:id/logs", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const medication = await storage.getMedication(req.params.id);
@@ -1384,7 +1417,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this child's site (includes org check)
       if (!await verifySiteAccess(child.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       const logs = await storage.getMedicationLogs(req.params.id);
       res.json(logs);
@@ -1394,7 +1427,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/medications", isAuthenticated, async (req, res) => {
+  app.post("/api/medications", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Verify child belongs to user's site
@@ -1404,7 +1437,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this child's site (includes org check)
       if (!await verifySiteAccess(child.siteId, ctx)) {
-        return res.status(403).json({ message: "Cannot create medication for child at different site" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const medication = await storage.createMedication(req.body);
@@ -1425,7 +1458,7 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/medications/:id", isAuthenticated, async (req, res) => {
+  app.patch("/api/medications/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const existingMedication = await storage.getMedication(req.params.id);
@@ -1438,7 +1471,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this child's site (includes org check)
       if (!await verifySiteAccess(child.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const medication = await storage.updateMedication(req.params.id, req.body);
@@ -1452,7 +1485,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/medications/:id/log", isAuthenticated, async (req, res) => {
+  app.post("/api/medications/:id/log", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const medication = await storage.getMedication(req.params.id);
@@ -1465,7 +1498,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this child's site (includes org check)
       if (!await verifySiteAccess(child.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const log = await storage.createMedicationLog({
@@ -1493,7 +1526,7 @@ export async function registerRoutes(
   });
 
   // Policies (scoped by user's organization)
-  app.get("/api/policies", isAuthenticated, async (req, res) => {
+  app.get("/api/policies", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const orgId = ctx.organizationId || (req.query.organizationId as string | undefined);
@@ -1517,7 +1550,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/policies/:id", isAuthenticated, async (req, res) => {
+  app.get("/api/policies/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const policy = await storage.getPolicy(req.params.id);
@@ -1526,7 +1559,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this organization's policies
       if (ctx.organizationId && policy.organizationId !== ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       const acks = await storage.getPolicyAcknowledgments(policy.id);
       res.json({ ...policy, acknowledgments: acks });
@@ -1536,12 +1569,12 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/policies", isAuthenticated, async (req, res) => {
+  app.post("/api/policies", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Only corporate admins can create policies
       if (!hasRole(ctx.role, ["corporate_admin"])) {
-        return res.status(403).json({ message: "Forbidden: Corporate admin access required" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const organizationId = req.body.organizationId || ctx.organizationId;
@@ -1569,12 +1602,12 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/policies/:id", isAuthenticated, async (req, res) => {
+  app.patch("/api/policies/:id", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Only corporate admins can update policies
       if (!hasRole(ctx.role, ["corporate_admin"])) {
-        return res.status(403).json({ message: "Forbidden: Corporate admin access required" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const existingPolicy = await storage.getPolicy(req.params.id);
@@ -1583,7 +1616,7 @@ export async function registerRoutes(
       }
       // Verify organization access
       if (ctx.organizationId && existingPolicy.organizationId !== ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const policy = await storage.updatePolicy(req.params.id, req.body);
@@ -1605,7 +1638,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/policies/:id/acknowledge", isAuthenticated, async (req, res) => {
+  app.post("/api/policies/:id/acknowledge", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       const policy = await storage.getPolicy(req.params.id);
@@ -1614,7 +1647,7 @@ export async function registerRoutes(
       }
       // Verify user has access to this organization's policies
       if (ctx.organizationId && policy.organizationId !== ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Not found" });
       }
       
       const ack = await storage.createPolicyAcknowledgment({
@@ -1639,7 +1672,7 @@ export async function registerRoutes(
   });
 
   // Event Log (scoped by user's organization/site)
-  app.get("/api/events", isAuthenticated, async (req, res) => {
+  app.get("/api/events", isAuthenticatedMulti, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
       // Corporate users can see all events, site users only see their site

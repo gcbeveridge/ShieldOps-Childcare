@@ -70,7 +70,9 @@ export const eventTypeEnum = pgEnum("event_type", [
   "child_enrolled",
   "child_updated",
   "guardian_added",
-  "evidence_added"
+  "evidence_added",
+  "user_created",
+  "user_logged_in"
 ]);
 
 // ============================================
