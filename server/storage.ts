@@ -60,6 +60,7 @@ export interface IStorage {
   getSiteUsers(organizationId?: string, siteId?: string): Promise<SiteUser[]>;
   getSiteUser(id: string): Promise<SiteUser | undefined>;
   getSiteUserByUserId(userId: string): Promise<SiteUser | undefined>;
+  getSiteUserByEmail(email: string): Promise<SiteUser | undefined>;
   createSiteUser(user: InsertSiteUser): Promise<SiteUser>;
   updateSiteUser(id: string, user: Partial<InsertSiteUser>): Promise<SiteUser | undefined>;
 
@@ -201,6 +202,11 @@ export class DatabaseStorage implements IStorage {
 
   async getSiteUserByUserId(userId: string): Promise<SiteUser | undefined> {
     const [user] = await db.select().from(siteUsers).where(eq(siteUsers.userId, userId));
+    return user;
+  }
+
+  async getSiteUserByEmail(email: string): Promise<SiteUser | undefined> {
+    const [user] = await db.select().from(siteUsers).where(eq(siteUsers.email, email));
     return user;
   }
 

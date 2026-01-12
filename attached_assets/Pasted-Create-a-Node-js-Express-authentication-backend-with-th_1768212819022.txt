@@ -1,0 +1,466 @@
+Create a Node.js/Express authentication backend with the following structure and files. Use the existing Replit Secrets (DATABASE_URL, JWT_KEY, SUPABASE_URL, SUPABASE_ANON_KEY).
+
+CRITICAL REQUIREMENTS:
+- Do NOT modify any database schema or tables
+- Do NOT create new tables
+- Use the existing PostgreSQL connection from DATABASE_URL secret
+- JWT tokens MUST include org_id and user_id in payload
+- All routes must enforce multi-tenant isolation
+
+CREATE THESE FILES EXACTLY:
+
+==================================================
+FILE: server/db.js
+==================================================
+const { Pool } = require('pg');
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: {
+    rejectUnauthorized: false
+  }
+});
+
+pool.on('connect', () => {
+  console.log('✅ Connected to Supabase PostgreSQL database');
+});
+
+pool.on('error', (err) => {
+  console.error('❌ Unexpected database error:', err);
+  process.exit(-1);
+});
+
+const query = async (text, params) => {
+  const start = Date.now();
+  try {
+    const res = await pool.query(text, params);
+    const duration = Date.now() - start;
+    console.log('Executed query', { text, duration, rows: res.rowCount });
+    return res;
+  } catch (error) {
+    console.error('Database query error:', error);
+    throw error;
+  }
+};
+
+const queryOne = async (text, params) => {
+  const result = await query(text, params);
+  return result.rows[0] || null;
+};
+
+module.exports = {
+  query,
+  queryOne,
+  pool
+};
+
+==================================================
+FILE: server/auth.middleware.js
+==================================================
+const jwt = require('jsonwebtoken');
+const db = require('./db');
+
+// Verify JWT token and attach user + org info to request
+const authenticate = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
+    
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'No token provided' });
+    }
+
+    const token = authHeader.substring(7);
+    
+    // Verify token
+    const decoded = jwt.verify(token, process.env.JWT_KEY);
+    
+    // Get user from database with org info
+    const user = await db.queryOne(
+      `SELECT u.*, ra.role, ra.scope_type, ra.scope_site_id
+       FROM users u
+       LEFT JOIN role_assignments ra ON ra.user_id = u.id
+       WHERE u.id = $1 AND u.status = 'active'`,
+      [decoded.userId]
+    );
+
+    if (!user) {
+      return res.status(401).json({ error: 'User not found or inactive' });
+    }
+
+    // Attach to request
+    req.user = {
+      id: user.id,
+      orgId: user.org_id,
+      email: user.email,
+      role: user.role,
+      scopeType: user.scope_type,
+      scopeSiteId: user.scope_site_id
+    };
+
+    next();
+  } catch (error) {
+    console.error('Authentication error:', error);
+    
+    if (error.name === 'JsonWebTokenError') {
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+    if (error.name === 'TokenExpiredError') {
+      return res.status(401).json({ error: 'Token expired' });
+    }
+    
+    return res.status(500).json({ error: 'Authentication failed' });
+  }
+};
+
+// Verify user belongs to the specified organization
+const verifyOrganizationAccess = (req, res, next) => {
+  const { orgId } = req.params;
+  
+  if (!orgId) {
+    return res.status(400).json({ error: 'Organization ID required' });
+  }
+
+  if (req.user.orgId !== orgId) {
+    return res.status(403).json({ error: 'Access denied: Wrong organization' });
+  }
+
+  next();
+};
+
+// Verify user has access to the specified site
+const verifySiteAccess = async (req, res, next) => {
+  try {
+    const { siteId } = req.params;
+    
+    if (!siteId) {
+      return res.status(400).json({ error: 'Site ID required' });
+    }
+
+    // First check: site must belong to user's org
+    const site = await db.queryOne(
+      'SELECT org_id FROM sites WHERE id = $1',
+      [siteId]
+    );
+
+    if (!site) {
+      return res.status(404).json({ error: 'Site not found' });
+    }
+
+    if (site.org_id !== req.user.orgId) {
+      return res.status(403).json({ error: 'Access denied: Site not in your organization' });
+    }
+
+    // Second check: if user is site-scoped, must match their assigned site
+    if (req.user.scopeType === 'SITE' && req.user.scopeSiteId !== siteId) {
+      return res.status(403).json({ error: 'Access denied: Not your assigned site' });
+    }
+
+    next();
+  } catch (error) {
+    console.error('Site access verification error:', error);
+    return res.status(500).json({ error: 'Access verification failed' });
+  }
+};
+
+module.exports = {
+  authenticate,
+  verifyOrganizationAccess,
+  verifySiteAccess
+};
+
+==================================================
+FILE: server/rbac.helpers.js
+==================================================
+const CORPORATE_ROLES = ['CORPORATE_ADMIN', 'CORPORATE_COMPLIANCE', 'CORPORATE_OPS', 'CORPORATE_VIEWER'];
+const SITE_ROLES = ['SITE_OWNER', 'SITE_DIRECTOR', 'SITE_ASST_DIRECTOR', 'SHIELD_CHAMPION', 'STAFF'];
+
+const requireRole = (...allowedRoles) => {
+  return (req, res, next) => {
+    if (!req.user || !req.user.role) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({ 
+        error: 'Insufficient permissions',
+        required: allowedRoles,
+        current: req.user.role
+      });
+    }
+
+    next();
+  };
+};
+
+const isCorporateRole = (role) => CORPORATE_ROLES.includes(role);
+const isSiteRole = (role) => SITE_ROLES.includes(role);
+
+module.exports = {
+  requireRole,
+  isCorporateRole,
+  isSiteRole,
+  CORPORATE_ROLES,
+  SITE_ROLES
+};
+
+==================================================
+FILE: server/auth.routes.js
+==================================================
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const db = require('./db');
+
+const router = express.Router();
+
+// POST /api/auth/signup
+router.post('/signup', async (req, res) => {
+  try {
+    const { email, password, firstName, lastName, orgId } = req.body;
+
+    // Validation
+    if (!email || !password || !firstName || !lastName || !orgId) {
+      return res.status(400).json({ error: 'All fields required' });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    }
+
+    // Check if user exists
+    const existingUser = await db.queryOne(
+      'SELECT id FROM users WHERE email = $1',
+      [email.toLowerCase()]
+    );
+
+    if (existingUser) {
+      return res.status(409).json({ error: 'User already exists' });
+    }
+
+    // Verify org exists
+    const org = await db.queryOne(
+      'SELECT id FROM organizations WHERE id = $1',
+      [orgId]
+    );
+
+    if (!org) {
+      return res.status(404).json({ error: 'Organization not found' });
+    }
+
+    // Hash password
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    // Create user
+    const user = await db.queryOne(
+      `INSERT INTO users (org_id, email, password_hash, first_name, last_name, status)
+       VALUES ($1, $2, $3, $4, $5, 'active')
+       RETURNING id, org_id, email, first_name, last_name, created_at`,
+      [orgId, email.toLowerCase(), passwordHash, firstName, lastName]
+    );
+
+    // Log event
+    await db.query(
+      `INSERT INTO event_log (org_id, actor_user_id, event_type, severity, summary, payload)
+       VALUES ($1, $2, 'USER_CREATED', 'INFO', $3, $4)`,
+      [
+        orgId,
+        user.id,
+        `New user created: ${email}`,
+        JSON.stringify({ email, firstName, lastName })
+      ]
+    );
+
+    res.status(201).json({
+      message: 'User created successfully',
+      user: {
+        id: user.id,
+        email: user.email,
+        firstName: user.first_name,
+        lastName: user.last_name,
+        orgId: user.org_id
+      }
+    });
+
+  } catch (error) {
+    console.error('Signup error:', error);
+    res.status(500).json({ error: 'Signup failed' });
+  }
+});
+
+// POST /api/auth/login
+router.post('/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password required' });
+    }
+
+    // Get user with role info
+    const user = await db.queryOne(
+      `SELECT u.*, ra.role, ra.scope_type, ra.scope_site_id
+       FROM users u
+       LEFT JOIN role_assignments ra ON ra.user_id = u.id
+       WHERE u.email = $1`,
+      [email.toLowerCase()]
+    );
+
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    if (user.status !== 'active') {
+      return res.status(403).json({ error: 'Account is not active' });
+    }
+
+    // Verify password
+    const validPassword = await bcrypt.compare(password, user.password_hash);
+    
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    // Update last login
+    await db.query(
+      'UPDATE users SET last_login_at = NOW() WHERE id = $1',
+      [user.id]
+    );
+
+    // Log event
+    await db.query(
+      `INSERT INTO event_log (org_id, actor_user_id, event_type, severity, summary)
+       VALUES ($1, $2, 'USER_LOGGED_IN', 'INFO', $3)`,
+      [user.org_id, user.id, `User logged in: ${email}`]
+    );
+
+    // Generate JWT with org_id and user_id
+    const token = jwt.sign(
+      {
+        userId: user.id,
+        orgId: user.org_id,
+        email: user.email,
+        role: user.role
+      },
+      process.env.JWT_KEY,
+      { expiresIn: '7d' }
+    );
+
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        firstName: user.first_name,
+        lastName: user.last_name,
+        orgId: user.org_id,
+        role: user.role,
+        scopeType: user.scope_type,
+        scopeSiteId: user.scope_site_id
+      }
+    });
+
+  } catch (error) {
+    console.error('Login error:', error);
+    res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+// GET /api/auth/me (get current user)
+router.get('/me', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'No token provided' });
+    }
+
+    const token = authHeader.substring(7);
+    const decoded = jwt.verify(token, process.env.JWT_KEY);
+
+    const user = await db.queryOne(
+      `SELECT u.*, ra.role, ra.scope_type, ra.scope_site_id
+       FROM users u
+       LEFT JOIN role_assignments ra ON ra.user_id = u.id
+       WHERE u.id = $1`,
+      [decoded.userId]
+    );
+
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    res.json({
+      id: user.id,
+      email: user.email,
+      firstName: user.first_name,
+      lastName: user.last_name,
+      orgId: user.org_id,
+      role: user.role,
+      scopeType: user.scope_type,
+      scopeSiteId: user.scope_site_id
+    });
+
+  } catch (error) {
+    console.error('Get user error:', error);
+    res.status(401).json({ error: 'Invalid token' });
+  }
+});
+
+module.exports = router;
+
+==================================================
+FILE: server/index.js
+==================================================
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const authRoutes = require('./auth.routes');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+
+// Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Auth routes
+app.use('/api/auth', authRoutes);
+
+// 404 handler
+app.use((req, res) => {
+  res.status(404).json({ error: 'Route not found' });
+});
+
+// Error handler
+app.use((err, req, res, next) => {
+  console.error('Server error:', err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
+// Start server
+app.listen(PORT, () => {
+  console.log(`🚀 Shield Ops server running on port ${PORT}`);
+  console.log(`📍 Health check: http://localhost:${PORT}/health`);
+  console.log(`🔐 Auth endpoints: http://localhost:${PORT}/api/auth/*`);
+});
+
+module.exports = app;
+
+==================================================
+
+AFTER CREATING FILES:
+1. Make sure all files are in the server/ directory
+2. Update package.json to include a start script: "start": "node server/index.js"
+3. Do NOT start the server yet - just create the files
+
+ACCEPTANCE CRITERIA:
+- All 5 files created in server/ directory
+- No database schema changes
+- No new tables created
+- All files use existing secrets
+- JWT includes org_id in payload

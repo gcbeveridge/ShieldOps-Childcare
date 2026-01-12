@@ -134,19 +134,28 @@ export type InsertSite = z.infer<typeof insertSiteSchema>;
 // SITE USERS (Users with roles at sites)
 // ============================================
 
+export const userStatusEnum = pgEnum("user_status", ["active", "inactive", "pending", "suspended"]);
+
 export const siteUsers = pgTable("site_users", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   userId: varchar("user_id").notNull(),
   organizationId: varchar("organization_id").notNull().references(() => organizations.id),
   siteId: varchar("site_id").references(() => sites.id),
-  role: userRoleEnum("role").notNull(),
+  email: text("email"),
+  passwordHash: text("password_hash"),
+  firstName: text("first_name"),
+  lastName: text("last_name"),
+  role: userRoleEnum("role"),
+  status: userStatusEnum("status").default("active"),
   isActive: boolean("is_active").default(true),
+  lastLoginAt: timestamp("last_login_at"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 }, (table) => [
   index("idx_site_users_user").on(table.userId),
   index("idx_site_users_org").on(table.organizationId),
   index("idx_site_users_site").on(table.siteId),
+  index("idx_site_users_email").on(table.email),
 ]);
 
 export const insertSiteUserSchema = createInsertSchema(siteUsers).omit({

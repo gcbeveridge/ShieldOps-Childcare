@@ -1,7 +1,9 @@
 import type { Express, Request, Response, NextFunction } from "express";
 import { createServer, type Server } from "http";
+import bcrypt from "bcryptjs";
 import { storage } from "./storage";
 import { setupAuth, isAuthenticated, registerAuthRoutes } from "./replit_integrations/auth";
+import { jwtAuthenticate, generateToken, verifyToken, type JwtPayload } from "./middleware/jwt";
 
 // User context for multi-tenancy
 interface UserContext {
@@ -9,6 +11,7 @@ interface UserContext {
   organizationId?: string;
   siteId?: string;
   role?: string;
+  authMethod?: "session" | "jwt";
 }
 
 export async function registerRoutes(
@@ -19,13 +22,28 @@ export async function registerRoutes(
   await setupAuth(app);
   registerAuthRoutes(app);
 
-  // Helper to get user ID from request
+  // Helper to get user ID from request (supports both auth methods)
   const getUserId = (req: any): string => {
+    if (req.jwtUser) {
+      return req.jwtUser.id;
+    }
     return req.user?.claims?.sub || "unknown";
   };
 
-  // Helper to get user context for multi-tenancy
+  // Helper to get user context for multi-tenancy (supports both auth methods)
   const getUserContext = async (req: any): Promise<UserContext> => {
+    // Check for JWT auth first
+    if (req.jwtUser) {
+      return {
+        userId: req.jwtUser.id,
+        organizationId: req.jwtUser.orgId,
+        siteId: req.jwtUser.scopeSiteId || undefined,
+        role: req.jwtUser.role || undefined,
+        authMethod: "jwt",
+      };
+    }
+    
+    // Fall back to session-based auth (Replit Auth)
     const userId = req.user?.claims?.sub || "unknown";
     const siteUser = await storage.getSiteUserByUserId(userId);
     return {
@@ -33,7 +51,21 @@ export async function registerRoutes(
       organizationId: siteUser?.organizationId,
       siteId: siteUser?.siteId || undefined,
       role: siteUser?.role,
+      authMethod: "session",
     };
+  };
+
+  // Combined auth middleware - accepts either JWT or session auth
+  const isAuthenticatedMulti = async (req: Request, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    
+    // If Bearer token is present, use JWT auth
+    if (authHeader && authHeader.startsWith("Bearer ")) {
+      return jwtAuthenticate(req, res, next);
+    }
+    
+    // Otherwise, use session-based auth
+    return isAuthenticated(req, res, next);
   };
 
   // Role-based access control helper
@@ -59,6 +91,157 @@ export async function registerRoutes(
     }
     next();
   };
+
+  // JWT Authentication Routes
+  // POST /api/auth/signup - Create new user account
+  app.post("/api/auth/signup", async (req, res) => {
+    try {
+      const { email, password, firstName, lastName, orgId } = req.body;
+
+      if (!email || !password || !firstName || !lastName || !orgId) {
+        return res.status(400).json({ error: "All fields required" });
+      }
+
+      if (password.length < 8) {
+        return res.status(400).json({ error: "Password must be at least 8 characters" });
+      }
+
+      const existingUser = await storage.getSiteUserByEmail(email.toLowerCase());
+      if (existingUser) {
+        return res.status(409).json({ error: "User already exists" });
+      }
+
+      const org = await storage.getOrganization(orgId);
+      if (!org) {
+        return res.status(404).json({ error: "Organization not found" });
+      }
+
+      const passwordHash = await bcrypt.hash(password, 10);
+
+      const user = await storage.createSiteUser({
+        organizationId: orgId,
+        email: email.toLowerCase(),
+        passwordHash,
+        firstName,
+        lastName,
+        status: "active",
+      });
+
+      await storage.createEventLog({
+        organizationId: orgId,
+        userId: user.id,
+        eventType: "user_created",
+        entityType: "site_user",
+        entityId: user.id,
+        metadata: { description: `New user created: ${email}`, email, firstName, lastName },
+      });
+
+      res.status(201).json({
+        message: "User created successfully",
+        user: {
+          id: user.id,
+          email: user.email,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          orgId: user.organizationId,
+        },
+      });
+    } catch (error) {
+      console.error("Signup error:", error);
+      res.status(500).json({ error: "Signup failed" });
+    }
+  });
+
+  // POST /api/auth/login - Authenticate and get JWT token
+  app.post("/api/auth/login", async (req, res) => {
+    try {
+      const { email, password } = req.body;
+
+      if (!email || !password) {
+        return res.status(400).json({ error: "Email and password required" });
+      }
+
+      const user = await storage.getSiteUserByEmail(email.toLowerCase());
+
+      if (!user) {
+        return res.status(401).json({ error: "Invalid credentials" });
+      }
+
+      if (user.status !== "active") {
+        return res.status(403).json({ error: "Account is not active" });
+      }
+
+      if (!user.passwordHash) {
+        return res.status(401).json({ error: "Invalid credentials" });
+      }
+
+      const validPassword = await bcrypt.compare(password, user.passwordHash);
+
+      if (!validPassword) {
+        return res.status(401).json({ error: "Invalid credentials" });
+      }
+
+      await storage.updateSiteUser(user.id, { lastLoginAt: new Date() });
+
+      await storage.createEventLog({
+        organizationId: user.organizationId,
+        userId: user.id,
+        eventType: "user_logged_in",
+        entityType: "site_user",
+        entityId: user.id,
+        metadata: { description: `User logged in: ${email}` },
+      });
+
+      const token = generateToken({
+        userId: user.id,
+        orgId: user.organizationId,
+        email: user.email || "",
+        role: user.role || undefined,
+      });
+
+      res.json({
+        token,
+        user: {
+          id: user.id,
+          email: user.email,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          orgId: user.organizationId,
+          role: user.role,
+          siteId: user.siteId,
+        },
+      });
+    } catch (error) {
+      console.error("Login error:", error);
+      res.status(500).json({ error: "Login failed" });
+    }
+  });
+
+  // GET /api/auth/me - Get current authenticated user
+  app.get("/api/auth/me", isAuthenticatedMulti, async (req: any, res) => {
+    try {
+      const ctx = await getUserContext(req);
+      const user = await storage.getSiteUser(ctx.userId);
+
+      if (!user) {
+        return res.status(404).json({ error: "User not found" });
+      }
+
+      res.json({
+        id: user.id,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        orgId: user.organizationId,
+        role: user.role,
+        siteId: user.siteId,
+        authMethod: ctx.authMethod,
+      });
+    } catch (error) {
+      console.error("Get user error:", error);
+      res.status(401).json({ error: "Invalid token" });
+    }
+  });
 
   // Dashboard (scoped by user's organization/site)
   app.get("/api/dashboard/stats", isAuthenticated, async (req, res) => {
@@ -120,12 +303,9 @@ export async function registerRoutes(
   app.get("/api/organizations/:id", isAuthenticated, async (req, res) => {
     try {
       const ctx = await getUserContext(req);
-      // All users can only access their own organization
-      if (ctx.organizationId !== req.params.id) {
-        return res.status(403).json({ message: "Forbidden" });
-      }
       const org = await storage.getOrganization(req.params.id);
-      if (!org) {
+      // Return 404 for both not found and cross-tenant access (prevents ID enumeration)
+      if (!org || ctx.organizationId !== req.params.id) {
         return res.status(404).json({ message: "Organization not found" });
       }
       res.json(org);
@@ -173,10 +353,12 @@ export async function registerRoutes(
       if (!hasRole(ctx.role, ["corporate_admin"])) {
         return res.status(403).json({ message: "Forbidden: Corporate admin access required" });
       }
+      // Return 404 for cross-org access (prevents ID enumeration)
       if (ctx.organizationId !== req.params.id) {
-        return res.status(403).json({ message: "Forbidden: Can only update your own organization" });
+        return res.status(404).json({ message: "Organization not found" });
       }
-      const org = await storage.updateOrganization(req.params.id, req.body);
+      const sanitized = stripForbiddenFields(req.body, ["id"]);
+      const org = await storage.updateOrganization(req.params.id, sanitized);
       if (!org) {
         return res.status(404).json({ message: "Organization not found" });
       }
@@ -224,13 +406,13 @@ export async function registerRoutes(
       if (!site) {
         return res.status(404).json({ message: "Site not found" });
       }
-      // Verify site belongs to user's organization
+      // Return 404 for cross-org access (prevents ID enumeration)
       if (site.organizationId !== ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Site not found" });
       }
       // Site users can only access their assigned site
       if (!hasRole(ctx.role, ["corporate_admin", "corporate_viewer"]) && ctx.siteId !== req.params.id) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Site not found" });
       }
       res.json(site);
     } catch (error) {
@@ -283,15 +465,15 @@ export async function registerRoutes(
       if (!existingSite) {
         return res.status(404).json({ message: "Site not found" });
       }
+      // Return 404 for cross-org access (prevents ID enumeration)
       if (existingSite.organizationId !== ctx.organizationId) {
-        return res.status(403).json({ message: "Forbidden: Cannot update site from different organization" });
+        return res.status(404).json({ message: "Site not found" });
       }
       
-      // Prevent changing organizationId
-      const updateData = { ...req.body };
-      delete updateData.organizationId;
+      // Strip forbidden fields
+      const sanitized = stripForbiddenFields(req.body, ["id", "organizationId"]);
       
-      const site = await storage.updateSite(req.params.id, updateData);
+      const site = await storage.updateSite(req.params.id, sanitized);
       if (!site) {
         return res.status(404).json({ message: "Site not found" });
       }
@@ -413,12 +595,9 @@ export async function registerRoutes(
     try {
       const ctx = await getUserContext(req);
       const child = await storage.getChild(req.params.id);
-      if (!child) {
+      // Return 404 for both not found and cross-tenant access (prevents ID enumeration)
+      if (!child || !await verifySiteAccess(child.siteId, ctx)) {
         return res.status(404).json({ message: "Child not found" });
-      }
-      // Verify user has access to this child's site (includes org check)
-      if (!await verifySiteAccess(child.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
       }
       res.json(child);
     } catch (error) {
@@ -473,18 +652,20 @@ export async function registerRoutes(
       if (!existingChild) {
         return res.status(404).json({ message: "Child not found" });
       }
-      // Verify user has access to this child's site (includes org check)
+      // Return 404 for cross-tenant access (prevents ID enumeration)
       if (!await verifySiteAccess(existingChild.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Child not found" });
       }
-      // Prevent changing siteId to a site user doesn't have access to
-      if (req.body.siteId) {
-        if (!await verifySiteAccess(req.body.siteId, ctx)) {
-          return res.status(403).json({ message: "Cannot move child to different site" });
+      
+      // Strip forbidden fields and validate siteId if being changed
+      const sanitized = stripForbiddenFields(req.body, ["id", "organizationId"]);
+      if (sanitized.siteId && sanitized.siteId !== existingChild.siteId) {
+        if (!await verifySiteAccess(sanitized.siteId, ctx)) {
+          return res.status(400).json({ message: "Invalid site" });
         }
       }
       
-      const child = await storage.updateChild(req.params.id, req.body);
+      const child = await storage.updateChild(req.params.id, sanitized);
       if (!child) {
         return res.status(404).json({ message: "Child not found" });
       }
@@ -548,6 +729,28 @@ export async function registerRoutes(
     }
     
     return false;
+  };
+
+  // Security helper: Strip forbidden fields from mutation payloads to prevent escalation
+  const stripForbiddenFields = (payload: Record<string, any>, forbiddenFields: string[]): Record<string, any> => {
+    const sanitized = { ...payload };
+    for (const field of forbiddenFields) {
+      delete sanitized[field];
+    }
+    return sanitized;
+  };
+
+  // Get allowed site IDs for the current user context
+  const getAllowedSiteIds = async (ctx: UserContext): Promise<Set<string>> => {
+    if (!ctx.organizationId) return new Set();
+    
+    const orgSites = await storage.getSites(ctx.organizationId);
+    
+    if (hasRole(ctx.role, ["corporate_admin", "corporate_viewer"])) {
+      return new Set(orgSites.map((s) => s.id));
+    }
+    
+    return new Set(ctx.siteId ? [ctx.siteId] : []);
   };
 
   // Guardians (with child relationships, scoped by organization/site)
@@ -686,16 +889,16 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Guardian not found" });
       }
       
-      // Verify user has access to this guardian
+      // Return 404 for cross-tenant access (prevents ID enumeration)
       const hasAccess = await verifyGuardianAccess(existingGuardian.id, ctx);
       if (!hasAccess) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Guardian not found" });
       }
       
-      // Guardian updates don't contain foreign keys that need validation
-      // (child linkages are handled separately if needed)
+      // Strip forbidden fields
+      const sanitized = stripForbiddenFields(req.body, ["id"]);
       
-      const guardian = await storage.updateGuardian(req.params.id, req.body);
+      const guardian = await storage.updateGuardian(req.params.id, sanitized);
       if (!guardian) {
         return res.status(404).json({ message: "Guardian not found" });
       }
@@ -761,12 +964,9 @@ export async function registerRoutes(
     try {
       const ctx = await getUserContext(req);
       const incident = await storage.getIncident(req.params.id);
-      if (!incident) {
+      // Return 404 for both not found and cross-tenant access (prevents ID enumeration)
+      if (!incident || !await verifySiteAccess(incident.siteId, ctx)) {
         return res.status(404).json({ message: "Incident not found" });
-      }
-      // Verify user has access to this incident's site (includes org check)
-      if (!await verifySiteAccess(incident.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
       }
       const child = await storage.getChild(incident.childId);
       const notifications = await storage.getParentNotifications(incident.id);
@@ -845,13 +1045,13 @@ export async function registerRoutes(
       if (!existingIncident) {
         return res.status(404).json({ message: "Incident not found" });
       }
-      // Verify user has access to this incident's site (includes org check)
+      // Return 404 for cross-tenant access (prevents ID enumeration)
       if (!await verifySiteAccess(existingIncident.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Incident not found" });
       }
       
-      // Validate foreign keys if being changed - prevent cross-org linkage
-      const updateData = { ...req.body };
+      // Strip forbidden fields and validate foreign keys if being changed
+      const updateData = stripForbiddenFields(req.body, ["id", "organizationId"]);
       if (updateData.siteId && updateData.siteId !== existingIncident.siteId) {
         if (!await verifySiteAccess(updateData.siteId, ctx)) {
           return res.status(403).json({ message: "Cannot move incident to different site/organization" });
@@ -895,9 +1095,9 @@ export async function registerRoutes(
       if (!existingIncident) {
         return res.status(404).json({ message: "Incident not found" });
       }
-      // Verify user has access to this incident's site (includes org check)
+      // Return 404 for cross-tenant access (prevents ID enumeration)
       if (!await verifySiteAccess(existingIncident.siteId, ctx)) {
-        return res.status(403).json({ message: "Forbidden" });
+        return res.status(404).json({ message: "Incident not found" });
       }
       
       const incident = await storage.closeIncident(req.params.id, getUserId(req));
