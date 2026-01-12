@@ -85,6 +85,60 @@ npm run db:push   # Push schema changes to database
 - Designed for directors under stress
 - Clear visual hierarchy with severity indicators
 
+## Security & Multi-Tenant RBAC
+
+### Authorization Model
+All API endpoints enforce multi-tenant data isolation via route-level authorization:
+
+1. **User Context**: `getUserContext(req)` retrieves the authenticated user's organizationId, siteId, and role
+2. **Organization-Level Checks**: `verifyOrganizationAccess()` validates entity org matches user's org
+3. **Site-Level Checks**: `verifySiteAccess()` validates org first, then site access for non-corporate roles
+4. **Guardian Checks**: `verifyGuardianAccess()` validates guardian is linked to children within user's org/site
+
+### Endpoint Authorization
+
+**Organizations**
+- All users can only see their own organization
+- Organization creation is restricted (disabled for security)
+- Updates require corporate_admin role AND matching org context
+
+**Sites**
+- Corporate users see all sites within their organization only
+- Site-level users see only their assigned site
+- Cross-organization queries are rejected with 403 Forbidden
+- Site creation/updates force organizationId from caller's context
+
+**Users**
+- User creation forces organizationId from caller context
+- Site assignment validated against caller's organization
+- Site owners can only create users for their own site
+
+**Children, Incidents, Medications**
+- All list endpoints filter by organization's sites
+- All detail/mutation endpoints use verifySiteAccess (includes org check)
+- Creation endpoints validate siteId via verifySiteAccess
+- Foreign keys (childId, siteId) validated before updates
+
+**Guardians**
+- Filtered by child linkages within user's org/site
+- Guardian access validated via verifyGuardianAccess
+
+**Parent Notifications**
+- All endpoints validate incident access via verifySiteAccess
+
+### Role Permissions
+- **corporate_admin**: Full access within their organization; can create sites/users
+- **corporate_viewer**: Read-only access within their organization
+- **site_owner**: Full access to their assigned site; can create users for their site
+- **site_director**: Full operational access to their site
+- **staff**: Limited access to their site's data
+
+### Defense-in-Depth Note
+Route-level authorization provides functional multi-tenant isolation. For enhanced security in production:
+- Consider adding organization filtering at the storage/database layer
+- Implement rate limiting to prevent ID enumeration
+- Add automated authorization tests for regression prevention
+
 ## Authority Hierarchy (Shieldy AI)
 1. Corporate Policy (highest)
 2. State Regulation

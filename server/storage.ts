@@ -87,6 +87,7 @@ export interface IStorage {
 
   // Parent Notifications
   getParentNotifications(incidentId: string): Promise<ParentNotification[]>;
+  getParentNotificationById(id: string): Promise<ParentNotification | undefined>;
   createParentNotification(notification: InsertParentNotification): Promise<ParentNotification>;
   acknowledgeNotification(id: string, signature?: string, notes?: string): Promise<ParentNotification | undefined>;
 
@@ -325,6 +326,11 @@ export class DatabaseStorage implements IStorage {
   // Parent Notifications
   async getParentNotifications(incidentId: string): Promise<ParentNotification[]> {
     return db.select().from(parentNotifications).where(eq(parentNotifications.incidentId, incidentId));
+  }
+
+  async getParentNotificationById(id: string): Promise<ParentNotification | undefined> {
+    const [notification] = await db.select().from(parentNotifications).where(eq(parentNotifications.id, id));
+    return notification;
   }
 
   async createParentNotification(notification: InsertParentNotification): Promise<ParentNotification> {
